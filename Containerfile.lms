@@ -21,6 +21,10 @@
 # - umask 0002: new files are group-writable, as frappe_docker's `chmod -R g=u` makes them. A chmod of the whole bench
 #   would copy every file of the base image into this layer.
 # - The .git folders go, as in frappe_docker's build.
+# - The caches and temp files that the step writes outside the bench go in the same step: the yarn cache (1.7 GB in
+#   the first image of 2026-12-04), the uv cache, ~/.yarn and the frappe user's folders in /tmp. frappe_docker's
+#   build leaves them in its build stage, because it copies only the bench into the image; the base image has none
+#   of them.
 
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
@@ -39,6 +43,8 @@ RUN test -n "${LMS_REPO}" && test -n "${LMS_TAG}" && \
   echo "{}" > sites/common_site_config.json && \
   rm sites/assets && \
   find apps/lms -path "*/.git" -prune -exec rm -rf {} + && \
+  rm -rf /home/frappe/.cache /home/frappe/.yarn && \
+  find /tmp -mindepth 1 -maxdepth 1 -user frappe -exec rm -rf {} + && \
   test -d apps/lms/lms && grep -qx lms sites/apps.txt
 
 VOLUME [ \
