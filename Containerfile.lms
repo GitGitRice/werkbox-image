@@ -13,6 +13,11 @@
 #   its entrypoint links sites/assets to them when a container starts). `bench build` writes to sites/assets, so the
 #   step links sites/assets to that folder for the build and removes the link after it, as frappe_docker's image has
 #   no sites/assets.
+# - The LMS front end reads socketio_port from sites/common_site_config.json when it is built (frontend/src/socket.js).
+#   In frappe_docker's one-step build the LMS is built inside `bench init`, while that file still holds bench's
+#   default config (socketio_port 9000); only after it does the build write {}. The base image already holds {}, so
+#   the step writes {"socketio_port": 9000} for the build, as the LMS's own CI does
+#   (.github/workflows/build-and-commit-assets.yml), and writes {} back after it.
 # - umask 0002: new files are group-writable, as frappe_docker's `chmod -R g=u` makes them. A chmod of the whole bench
 #   would copy every file of the base image into this layer.
 # - The .git folders go, as in frappe_docker's build.
@@ -29,7 +34,9 @@ WORKDIR /home/frappe/frappe-bench
 RUN test -n "${LMS_REPO}" && test -n "${LMS_TAG}" && \
   umask 0002 && \
   ln -s /home/frappe/frappe-bench/assets sites/assets && \
+  echo '{"socketio_port": 9000}' > sites/common_site_config.json && \
   bench get-app --branch "${LMS_TAG}" "${LMS_REPO}" && \
+  echo "{}" > sites/common_site_config.json && \
   rm sites/assets && \
   find apps/lms -path "*/.git" -prune -exec rm -rf {} + && \
   test -d apps/lms/lms && grep -qx lms sites/apps.txt
