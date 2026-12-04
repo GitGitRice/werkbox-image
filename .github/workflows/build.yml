@@ -1,0 +1,279 @@
+# build.yml: builds the image that werkbox.dev runs and pushes it to ghcr.io.
+#
+# Contract (the Learning repo, CS/MAP.md, slice 2, plan session "split image built in GitHub Actions", 2026-12-04):
+# - Started by hand only (workflow_dispatch), from the Mac, at the image_build tag of site/pins.json:
+#     gh workflow run build.yml -R GitGitRice/werkbox-image --ref <image_build tag> -f pins="$(cat site/pins.json)" -f tag=<tag>
+#     gh run watch -R GitGitRice/werkbox-image
+#   Inputs: pins (the text of site/pins.json) and tag (YYYY-MM-DD or YYYY-MM-DD-n, the part of FRAPPE_IMAGE after ":").
+# - runs-on ubuntu-24.04-arm; platform linux/arm64 only. Permissions: contents read, packages write. The only secret is
+#   GITHUB_TOKEN, used for the ghcr.io login; it never goes into a build (no --secret, no build argument).
+# - Refuse before any build: a null pin; a tag of frappe, payments, lms or image_build that does not point at its
+#   commit; github.sha not equal to the image_build commit (the recipe is the pinned one); an existing
+#   ghcr.io/gitgitrice/werkbox-frappe:<tag> (a tag is pushed once).
+# - frappe_docker at its pinned commit is the build context (its resources/core/ files).
+# - The base tag: <frappe12>-<payments12>-<frappe_docker12>-<first 12 hex of sha256 of Containerfile.base>. When the
+#   base image with that tag exists, use its digest; else build Containerfile.base (Frappe at its tag, Payments at its
+#   tag), push it and take its digest.
+# - Build Containerfile.lms with FROM ghcr.io/gitgitrice/werkbox-frappe-base@<digest>; it adds the LMS at its tag.
+#   Six labels: werkbox.frappe, werkbox.payments, werkbox.lms, werkbox.frappe_docker, werkbox.image_build = the pinned
+#   commits; werkbox.base = the digest.
+# - Before the push, on the built image: sites/ holds only apps.txt, apps.json, common_site_config.json ({}) and
+#   assets; no environment value and no file in the whole image matches the token shape of plan test I14. Else fail
+#   with no push. Then push the tag and print its digest.
+# How the two Containerfiles do their work is written at the top of each.
+
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      pins:
+        description: The text of site/pins.json
+        required: true
+        type: string
+      tag:
+        description: The image tag, YYYY-MM-DD or YYYY-MM-DD-n
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    env:
+      REGISTRY: ghcr.io
+      IMAGE: gitgitrice/werkbox-frappe
+      BASE: gitgitrice/werkbox-frappe-base
+      # A GitHub token: the shape of plan test I14.
+      TOKEN_SHAPE: 'gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}'
+    steps:
+      - name: Read the pins and the tag
+        env:
+          PINS: ${{ inputs.pins }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ $TAG =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(-[0-9]+)?$ ]] || { echo "::error::the tag '$TAG' is not YYYY-MM-DD or YYYY-MM-DD-n"; exit 1; }
+          echo "TAG=$TAG" >>"$GITHUB_ENV"
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          try:
+              pins = json.loads(os.environ["PINS"])
+          except ValueError as e:
+              fail(f"the input pins is not JSON: {e}")
+          lines = []
+          for app in ("frappe", "payments", "lms", "falcon", "frappe_docker", "image_build"):
+              pin = pins.get(app)
+              if not isinstance(pin, dict):
+                  fail(f"pins.json has no pin {app}")
+              keys = ("repo", "commit") if app == "frappe_docker" else ("repo", "tag", "commit")
+              for key in keys:
+                  if not pin.get(key):
+                      fail(f"the pin {app} has a null {key}")
+              if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", pin["repo"]):
+                  fail(f"the repo of {app} is not a GitHub address: {pin['repo']}")
+              if not re.fullmatch(r"[0-9a-f]{40}", pin["commit"]):
+                  fail(f"the commit of {app} is not 40 hex: {pin['commit']}")
+              if "tag" in keys and not re.fullmatch(r"[A-Za-z0-9._-]+", pin["tag"]):
+                  fail(f"the tag of {app} has a character that is not allowed: {pin['tag']}")
+              for key in keys:
+                  lines.append(f"{app.upper()}_{key.upper()}={pin[key]}")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Check that each tag points at its pinned commit, and that this run is the pinned recipe
+        run: |
+          check_tag() {
+            local app=$1 repo=$2 tag=$3 commit=$4 out at
+            out=$(git ls-remote "$repo" "refs/tags/$tag" "refs/tags/$tag^{}")
+            at=$(awk -v r="refs/tags/$tag^{}" '$2 == r { print $1 }' <<<"$out")
+            [[ -n $at ]] || at=$(awk -v r="refs/tags/$tag" '$2 == r { print $1 }' <<<"$out")
+            [[ $at == "$commit" ]] || { echo "::error::the tag $tag of $app points at '${at:-nothing}', pins.json says $commit"; exit 1; }
+            echo "$app: $tag -> $commit"
+          }
+          check_tag frappe "$FRAPPE_REPO" "$FRAPPE_TAG" "$FRAPPE_COMMIT"
+          check_tag payments "$PAYMENTS_REPO" "$PAYMENTS_TAG" "$PAYMENTS_COMMIT"
+          check_tag lms "$LMS_REPO" "$LMS_TAG" "$LMS_COMMIT"
+          check_tag image_build "$IMAGE_BUILD_REPO" "$IMAGE_BUILD_TAG" "$IMAGE_BUILD_COMMIT"
+          [[ $IMAGE_BUILD_REPO == "https://github.com/$GITHUB_REPOSITORY" ]] \
+            || { echo "::error::the image_build pin names $IMAGE_BUILD_REPO, this run is https://github.com/$GITHUB_REPOSITORY"; exit 1; }
+          [[ $GITHUB_SHA == "$IMAGE_BUILD_COMMIT" ]] \
+            || { echo "::error::this run is at $GITHUB_SHA, the image_build pin is $IMAGE_BUILD_COMMIT: start it with --ref $IMAGE_BUILD_TAG"; exit 1; }
+
+      - name: Log in to ghcr.io, and refuse a tag that exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+          # Helpers for the later steps. They read GH_TOKEN from the step's environment; the file holds no secret.
+          cat >"$RUNNER_TEMP/registry.sh" <<'SH'
+          # reg_token <repo>: a registry token for pull and push on $REGISTRY/<repo>.
+          reg_token() {
+            curl -sSf -u "$GITHUB_ACTOR:$GH_TOKEN" "https://$REGISTRY/token?service=$REGISTRY&scope=repository:$1:pull,push" \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])'
+          }
+          # manifest <repo> <ref> <file>: writes the manifest to <file>; prints its digest, or nothing when it does not exist.
+          manifest() {
+            local token code
+            token=$(reg_token "$1") || { echo "::error::no registry token for $1" >&2; return 1; }
+            code=$(curl -sS -o "$3" -D "$3.headers" -w '%{http_code}' -H "Authorization: Bearer $token" \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+              "https://$REGISTRY/v2/$1/manifests/$2")
+            case $code in
+              404) ;;
+              200) tr -d '\r' <"$3.headers" | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }' ;;
+              *) echo "::error::$REGISTRY answered $code for $1:$2: $(head -c 300 "$3")" >&2; return 1 ;;
+            esac
+          }
+          SH
+          . "$RUNNER_TEMP/registry.sh"
+          if [[ -n $(manifest "$IMAGE" "$TAG" /tmp/image.json) ]]; then
+            echo "::error::$REGISTRY/$IMAGE:$TAG exists: a tag is pushed once; use a new tag"; exit 1
+          fi
+          echo "$REGISTRY/$IMAGE:$TAG does not exist yet"
+
+      - name: Make room on the disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache || true
+          df -h /
+
+      - name: Fetch the recipe (this repo at the pinned commit) and frappe_docker at its pinned commit
+        run: |
+          fetch() {
+            local dir=$1 repo=$2 commit=$3
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$repo"
+            git -C "$dir" fetch -q --depth 1 origin "$commit"
+            git -C "$dir" checkout -q --detach FETCH_HEAD
+            [[ $(git -C "$dir" rev-parse HEAD) == "$commit" ]] || { echo "::error::$dir is not at $commit"; exit 1; }
+          }
+          fetch recipe "$IMAGE_BUILD_REPO" "$IMAGE_BUILD_COMMIT"
+          fetch frappe_docker "$FRAPPE_DOCKER_REPO" "$FRAPPE_DOCKER_COMMIT"
+
+      - name: Base image (Frappe and Payments)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          . "$RUNNER_TEMP/registry.sh"
+          recipe12=$(sha256sum recipe/Containerfile.base | cut -c1-12)
+          base_tag=${FRAPPE_COMMIT:0:12}-${PAYMENTS_COMMIT:0:12}-${FRAPPE_DOCKER_COMMIT:0:12}-$recipe12
+          base_digest=$(manifest "$BASE" "$base_tag" /tmp/base.json)
+          if [[ -n $base_digest ]]; then
+            echo "the base image $BASE:$base_tag exists: $base_digest (not built again)"
+            echo "BASE_BUILT=no" >>"$GITHUB_ENV"
+          else
+            echo "build the base image $BASE:$base_tag"
+            start=$(date +%s)
+            docker build --platform linux/arm64 --provenance=false --sbom=false \
+              --build-arg FRAPPE_PATH="$FRAPPE_REPO" \
+              --build-arg FRAPPE_BRANCH="$FRAPPE_TAG" \
+              --build-arg PAYMENTS_REPO="$PAYMENTS_REPO" \
+              --build-arg PAYMENTS_TAG="$PAYMENTS_TAG" \
+              --tag "$REGISTRY/$BASE:$base_tag" \
+              --file recipe/Containerfile.base frappe_docker
+            docker push "$REGISTRY/$BASE:$base_tag"
+            base_digest=$(manifest "$BASE" "$base_tag" /tmp/base.json)
+            [[ -n $base_digest ]] || { echo "::error::the pushed base image $BASE:$base_tag has no digest"; exit 1; }
+            echo "BASE_BUILT=yes ($(( ($(date +%s) - start) / 60 )) min)" >>"$GITHUB_ENV"
+            # The build stage of the base image is not needed for the LMS image.
+            docker builder prune -a -f >/dev/null
+            df -h /
+          fi
+          [[ $base_digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the base digest '$base_digest' is not sha256:<64 hex>"; exit 1; }
+          echo "BASE_TAG=$base_tag" >>"$GITHUB_ENV"
+          echo "BASE_DIGEST=$base_digest" >>"$GITHUB_ENV"
+
+      - name: LMS image
+        run: |
+          start=$(date +%s)
+          docker build --platform linux/arm64 --provenance=false --sbom=false \
+            --build-arg BASE_IMAGE="$REGISTRY/$BASE@$BASE_DIGEST" \
+            --build-arg LMS_REPO="$LMS_REPO" \
+            --build-arg LMS_TAG="$LMS_TAG" \
+            --label werkbox.frappe="$FRAPPE_COMMIT" \
+            --label werkbox.payments="$PAYMENTS_COMMIT" \
+            --label werkbox.lms="$LMS_COMMIT" \
+            --label werkbox.frappe_docker="$FRAPPE_DOCKER_COMMIT" \
+            --label werkbox.image_build="$IMAGE_BUILD_COMMIT" \
+            --label werkbox.base="$BASE_DIGEST" \
+            --tag "$REGISTRY/$IMAGE:$TAG" \
+            --file recipe/Containerfile.lms frappe_docker
+          echo "LMS_BUILD_MIN=$(( ($(date +%s) - start) / 60 ))" >>"$GITHUB_ENV"
+
+      - name: Check the image before the push (sites, no token)
+        run: |
+          img=$REGISTRY/$IMAGE:$TAG
+          # sites/ holds only apps.txt, apps.json, common_site_config.json ({}) and assets.
+          sites=$(docker run --rm --entrypoint ls "$img" -A sites)
+          extra=$(grep -vxE 'apps\.txt|apps\.json|common_site_config\.json|assets' <<<"$sites" || true)
+          [[ -z $extra ]] || { echo "::error::sites/ holds more than allowed: $extra"; exit 1; }
+          config=$(docker run --rm --entrypoint cat "$img" sites/common_site_config.json)
+          python3 -c 'import json, sys; sys.exit(json.loads(sys.argv[1]) != {})' "$config" \
+            || { echo "::error::sites/common_site_config.json is not {}: $config"; exit 1; }
+          # No environment value has the token shape.
+          if docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$img" | grep -qE "$TOKEN_SHAPE"; then
+            echo "::error::an environment value of the image has the shape of a GitHub token"; exit 1
+          fi
+          # No file in the whole image has the token shape: every top-level folder but the kernel's proc, sys and dev
+          # (grep: 1 = no match, 0 = a match, 2 = an error).
+          rc=0
+          # shellcheck disable=SC2016  # $1 is for the shell in the image
+          docker run --rm --user root --entrypoint sh "$img" -c \
+            'cd / && exec grep -rIlE "$1" $(ls -A / | grep -vxE "proc|sys|dev")' sh "$TOKEN_SHAPE" >/tmp/token-files || rc=$?
+          case $rc in
+            1) echo "no file in the image has the shape of a GitHub token" ;;
+            0) echo "::error::files in the image have the shape of a GitHub token:"; cat /tmp/token-files; exit 1 ;;
+            *) echo "::error::the token scan failed (grep exit $rc)"; exit 1 ;;
+          esac
+
+      - name: Push, and print the digest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          . "$RUNNER_TEMP/registry.sh"
+          docker push "$REGISTRY/$IMAGE:$TAG"
+          digest=$(manifest "$IMAGE" "$TAG" /tmp/image.json)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the pushed image has no digest"; exit 1; }
+          manifest "$BASE" "$BASE_DIGEST" /tmp/base.json >/dev/null
+          # The compressed size of the layers this image adds to the base image: what a server that holds the base pulls.
+          # A report only: plan test I13 checks the layer order on the live image.
+          sizes=$(python3 - /tmp/image.json /tmp/base.json <<'PY'
+          import json, sys
+          try:
+              image, base = (json.load(open(path))["layers"] for path in sys.argv[1:3])
+          except (KeyError, ValueError) as e:
+              print(f"not known (a manifest has no layer list: {e})")
+              sys.exit(0)
+          shared = [layer["digest"] for layer in image[:len(base)]] == [layer["digest"] for layer in base]
+          mb = lambda layers: sum(layer["size"] for layer in layers) / 1e6
+          print(f"base {mb(base):.0f} MB in {len(base)} layers; added {mb(image[len(base):]):.0f} MB in "
+                f"{len(image) - len(base)} layers; the image begins with the base layers: {'yes' if shared else 'NO'}")
+          PY
+          )
+          {
+            echo "### $REGISTRY/$IMAGE:$TAG"
+            echo
+            echo "- digest: \`$digest\`"
+            echo "- base: \`$REGISTRY/$BASE:$BASE_TAG\` = \`$BASE_DIGEST\` (built: $BASE_BUILT)"
+            echo "- LMS image build: $LMS_BUILD_MIN min"
+            echo "- layers (compressed): $sizes"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "digest: $digest"
+
+      - name: Log out of ghcr.io
+        if: always()
+        run: docker logout "$REGISTRY" || true

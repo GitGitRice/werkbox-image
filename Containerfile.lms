@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+#
+# Containerfile.lms: the image ghcr.io/gitgitrice/werkbox-frappe:<tag> that werkbox.dev runs. It adds our LMS to the
+# bench of the base image (Frappe and Payments, Containerfile.base) and nothing else.
+# Built by .github/workflows/build.yml with BASE_IMAGE = ghcr.io/gitgitrice/werkbox-frappe-base@<digest>, LMS_REPO and
+# LMS_TAG from site/pins.json. The workflow sets the six werkbox.* labels.
+#
+# Why one RUN step on top of the base image: every layer of the base image stays as it is, so the image's layers begin
+# with the base image's layers (plan test I13) and a new LMS pin pulls only this step's layer. The step's layer holds
+# exactly what `bench get-app` adds or changes: apps/lms, the LMS's Python packages in env/, its built assets, and the
+# lines for the LMS in sites/apps.txt and sites/apps.json.
+# - The base image keeps its assets in /home/frappe/frappe-bench/assets (frappe_docker moves them out of sites/, and
+#   its entrypoint links sites/assets to them when a container starts). `bench build` writes to sites/assets, so the
+#   step links sites/assets to that folder for the build and removes the link after it, as frappe_docker's image has
+#   no sites/assets.
+# - umask 0002: new files are group-writable, as frappe_docker's `chmod -R g=u` makes them. A chmod of the whole bench
+#   would copy every file of the base image into this layer.
+# - The .git folders go, as in frappe_docker's build.
+
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+ARG LMS_REPO
+ARG LMS_TAG
+
+USER frappe
+WORKDIR /home/frappe/frappe-bench
+
+RUN test -n "${LMS_REPO}" && test -n "${LMS_TAG}" && \
+  umask 0002 && \
+  ln -s /home/frappe/frappe-bench/assets sites/assets && \
+  bench get-app --branch "${LMS_TAG}" "${LMS_REPO}" && \
+  rm sites/assets && \
+  find apps/lms -path "*/.git" -prune -exec rm -rf {} + && \
+  test -d apps/lms/lms && grep -qx lms sites/apps.txt
+
+VOLUME [ \
+  "/home/frappe/frappe-bench/sites", \
+  "/home/frappe/frappe-bench/logs" \
+]
