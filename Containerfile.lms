@@ -20,6 +20,12 @@
 #   (.github/workflows/build-and-commit-assets.yml), and writes {} back after it.
 # - umask 0002: new files are group-writable, as frappe_docker's `chmod -R g=u` makes them. A chmod of the whole bench
 #   would copy every file of the base image into this layer.
+# - The lockfile guard (LMS patch 0009; CS/surface.txt, slice 5, "LMS front end lockfiles"): `bench get-app` runs
+#   `yarn install --check-files` in apps/lms and in apps/lms/frontend, which is not frozen. When a range has no entry
+#   in a lockfile, yarn takes the newest version on the registry and rewrites the lockfile, so two builds from the same
+#   pins could hold different packages. `git diff --exit-code` on the two lockfiles, right after `bench get-app` and
+#   while apps/lms/.git still exists, prints what yarn changed and stops the build, so no image is pushed. Close a
+#   gap with a fork commit that adds the entries and a new lms pin, never by a change of this guard.
 # - The .git folders go, as in frappe_docker's build.
 # - The caches and temp files that the step writes outside the bench go in the same step: the yarn cache (1.7 GB in
 #   the first image of 2026-12-04), the uv cache, ~/.yarn and the frappe user's folders in /tmp. frappe_docker's
@@ -40,6 +46,7 @@ RUN test -n "${LMS_REPO}" && test -n "${LMS_TAG}" && \
   ln -s /home/frappe/frappe-bench/assets sites/assets && \
   echo '{"socketio_port": 9000}' > sites/common_site_config.json && \
   bench get-app --branch "${LMS_TAG}" "${LMS_REPO}" && \
+  git -C apps/lms diff --exit-code -- yarn.lock frontend/yarn.lock && \
   echo "{}" > sites/common_site_config.json && \
   rm sites/assets && \
   find apps/lms -path "*/.git" -prune -exec rm -rf {} + && \
